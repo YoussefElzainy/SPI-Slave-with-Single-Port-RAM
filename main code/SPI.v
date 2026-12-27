@@ -1,112 +1,81 @@
+// SPI slave. One transaction: assert ss_n, send one direction bit
+// (0 = write, 1 = read), then a 10-bit word, MSB first. A read-data
+// transaction then returns 8 bits on MISO, MSB first.
 module Spi_slave #(
-    parameter IDLE = 3'b000,
-    parameter WRITE =3'b001,
-    parameter CHK_CMD =3'b010,
-    parameter READ_ADD =3'b011,
-    parameter READ_DATA =3'b100
+    parameter IDLE      = 3'b000,
+    parameter WRITE     = 3'b001,
+    parameter CHK_CMD   = 3'b010,
+    parameter READ_ADD  = 3'b011,
+    parameter READ_DATA = 3'b100
 ) (
-    input MOSI,ss_n,clk,rst,tx_valid, input [7:0] tx_data,
-    output reg[9:0] rx_data, output reg rx_valid, MISO
+    input MOSI, ss_n, clk, rst, tx_valid,
+    input [7:0] tx_data,
+    output reg [9:0] rx_data,
+    output reg rx_valid, MISO
 );
-    reg get_add; // internal signal to identify to either read address or read data (0 -> read address , 1 -> read data)
-    reg [2:0] cs,ns ;
-    reg [3:0] IO_Ctr;
-    
+    reg       has_read_addr;   // 1: next read transaction returns data
+    reg [2:0] cs, ns;
+    reg [3:0] rx_count;        // bits still to receive
+    reg [3:0] tx_count;        // bits still to send
+    reg [7:0] tx_shift;
 
-// NEXT STATE MODULE 
-
-   always @(ss_n,MOSI) begin
-   
-        if (ss_n ) begin
-            ns <= IDLE;
-            if (cs==READ_ADD)   get_add =1; // read address and set get_add 
-            else if (cs==READ_DATA)     get_add =0; // read data and clear ger_add
-        end
-
-        else begin
+    // Next-state logic
+    always @(*) begin
         case (cs)
-           IDLE : ns <= CHK_CMD;
-           WRITE : ns<= WRITE;
-           READ_ADD : ns<= READ_ADD;
-           READ_DATA : ns<= READ_DATA;
-           CHK_CMD : if (get_add && MOSI) ns<=READ_DATA;
-                    else if (MOSI) ns<= READ_ADD;
-                    else ns<= WRITE;
-            default: ns<=IDLE;
-        endcase
-        end
-   end
-
-// CURRENT STATE MODULE 
-
-always @(posedge clk ) begin
-    if (~rst)
-        cs <=IDLE;
-    else
-        cs <= ns;
-    
-end
-
-
-// OUTPUT LOGIC MODULE
-
-always @(posedge clk) begin
-    if (~rst) begin
-        get_add <= 0; // get address -> (0 -> read address, 1 -> read data)
-        rx_data <= 0; 
-        rx_valid <= 0; // 1 -> data 
-        MISO <= 0;
-    end
-    else begin
-        case (cs)
-            IDLE: rx_valid <= 0; // wait mode
-            
-            CHK_CMD: IO_Ctr <= 10; // Setting the counter by 10 for the serial read/write operation 
-            
-            WRITE: begin
-                if (IO_Ctr > 0) begin
-                    rx_valid <= 0; // still reading data from the master
-                    rx_data[IO_Ctr - 1] <= MOSI; // receiving data bit by bit from the MOSI 
-                    IO_Ctr <= IO_Ctr - 1; // decrementing the counter by one
-                end
-                else begin
-                    rx_valid <= 1; // when the counter reaches the zero -> this means that the data is received (rx_valid = 1) 
-                end
-            end
-            
-            READ_ADD: begin
-                if (IO_Ctr > 0) begin
-                    rx_data[IO_Ctr - 1] <= MOSI; // reading the address from the master 
-                    IO_Ctr <= IO_Ctr - 1; // decrementing the counter after each step
-                end 
-                else begin
-                    rx_valid <= 1; // when the counter reaches the zero -> this means that the data is received (rx_valid = 1)
-                end
-            end
-            
-            READ_DATA: begin
-                if (tx_valid) begin // if tx_valid is set -> means that the tx_data is ready to be sent to the master 
-                    rx_valid <= 0; 
-                    if (IO_Ctr > 0) begin 
-                        MISO <= tx_data[IO_Ctr - 1]; // sending data to the MISO bit by bit (10 -> 0 - 9) 
-                        IO_Ctr <= IO_Ctr - 1; // decrementing the counter by one each step 
-                    end
-                end
-                else begin
-                  
-                    if (IO_Ctr > 0) begin
-                        rx_data[IO_Ctr - 1] <= MOSI;
-                        IO_Ctr <= IO_Ctr - 1;
-                    end
-                    
-                    else begin
-                        rx_valid <= 1; // the data is ready in the ram 
-                        IO_Ctr <= 8; 
-                    end
-                end
-            end
+            IDLE:    ns = ss_n ? IDLE : CHK_CMD;
+            CHK_CMD: if (ss_n)               ns = IDLE;
+                     else if (!MOSI)         ns = WRITE;
+                     else if (has_read_addr) ns = READ_DATA;
+                     else                    ns = READ_ADD;
+            WRITE, READ_ADD, READ_DATA: ns = ss_n ? IDLE : cs;
+            default: ns = IDLE;
         endcase
     end
-end
 
+    // State register
+    always @(posedge clk) begin
+        if (~rst) cs <= IDLE;
+        else      cs <= ns;
+    end
+
+    // Datapath and outputs
+    always @(posedge clk) begin
+        if (~rst) begin
+            has_read_addr <= 0;
+            rx_data  <= 0;
+            rx_valid <= 0;
+            MISO     <= 0;
+            rx_count <= 0;
+            tx_count <= 0;
+            tx_shift <= 0;
+        end else begin
+            rx_valid <= 0;
+            if (cs == IDLE || cs == CHK_CMD) begin
+                rx_count <= 10;
+                tx_count <= 0;
+                MISO     <= 0;
+            end else if (!ss_n) begin
+                if (rx_count > 0) begin
+                    rx_data[rx_count - 1] <= MOSI;
+                    rx_count <= rx_count - 1;
+                    if (rx_count == 1) begin
+                        rx_valid <= 1;
+                        if (cs == READ_ADD) has_read_addr <= 1;
+                    end
+                end
+
+                if (cs == READ_DATA) begin
+                    if (tx_valid) begin
+                        tx_shift <= tx_data;
+                        tx_count <= 8;
+                        has_read_addr <= 0;
+                    end else if (tx_count > 0) begin
+                        MISO     <= tx_shift[7];
+                        tx_shift <= {tx_shift[6:0], 1'b0};
+                        tx_count <= tx_count - 1;
+                    end
+                end
+            end
+        end
+    end
 endmodule
