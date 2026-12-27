@@ -2,6 +2,10 @@
 
 An SPI slave connected to a 256 x 8-bit synchronous RAM, written in Verilog HDL.
 
+## Overview Diagram
+
+![SPI Slave with Single-Port RAM overview diagram](docs/overview.png)
+
 ## Modules
 
 | Module | Role |
